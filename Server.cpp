@@ -19,7 +19,7 @@ const char kHttpResponseTemplate[] =
 }  // namespace
 
 Server::Server(int port)
-    : port_(port), worker_count_(8), listen_socket_(INVALID_SOCKET) {
+    : port_(port), worker_count_(64), listen_socket_(INVALID_SOCKET) {
 #if defined(__MINGW32__) && !defined(_GLIBCXX_HAS_GTHREADS)
     InitializeCriticalSection(&queue_lock_);
     queue_semaphore_ = CreateSemaphore(nullptr, 0, 0x7fffffff, nullptr);
@@ -157,29 +157,35 @@ void Server::serveForever() {
             continue;
         }
 
-        SOCKET client_socket = accept(listen_socket_, nullptr, nullptr);
+        while (true) {
+            SOCKET client_socket = accept(listen_socket_, nullptr, nullptr);
 
-        if (client_socket == INVALID_SOCKET) {
-            const int accept_error = WSAGetLastError();
-            if (accept_error != WSAEWOULDBLOCK) {
-                std::cerr << "accept() failed with error: " << accept_error
-                          << std::endl;
+            if (client_socket == INVALID_SOCKET) {
+                const int accept_error = WSAGetLastError();
+                if (accept_error != WSAEWOULDBLOCK) {
+                    std::cerr << "accept() failed with error: " << accept_error
+                              << std::endl;
+                }
+                break;
             }
-            continue;
-        }
+
+            // Set accepted socket to blocking mode (Windows inherits non-blocking by default)
+            u_long non_blocking_mode = 0;
+            ioctlsocket(client_socket, FIONBIO, &non_blocking_mode);
 
 #if defined(__MINGW32__) && !defined(_GLIBCXX_HAS_GTHREADS)
-        EnterCriticalSection(&queue_lock_);
-        client_queue_.push(client_socket);
-        LeaveCriticalSection(&queue_lock_);
-        ReleaseSemaphore(queue_semaphore_, 1, nullptr);
-#else
-        {
-            std::lock_guard<std::mutex> lock(queue_mutex_);
+            EnterCriticalSection(&queue_lock_);
             client_queue_.push(client_socket);
-        }
-        queue_cv_.notify_one();
+            LeaveCriticalSection(&queue_lock_);
+            ReleaseSemaphore(queue_semaphore_, 1, nullptr);
+#else
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                client_queue_.push(client_socket);
+            }
+            queue_cv_.notify_one();
 #endif
+        }
     }
 }
 
@@ -217,30 +223,29 @@ void Server::handle_client(SOCKET client_socket) {
     char request_buffer[4096];
     char response_buffer[8192];
 
-    std::cout << "[Thread ID: " << GetCurrentThreadId() << "] Client connected"
-              << std::endl;
+    // std::cout << "[Thread ID: " << GetCurrentThreadId() << "] Client connected"
+    //           << std::endl;
 
     const int bytes_received =
         recv(client_socket, request_buffer, sizeof(request_buffer) - 1, 0);
     if (bytes_received > 0) {
         request_buffer[bytes_received] = '\0';
-    }
 
-#if defined(__MINGW32__) && !defined(_GLIBCXX_HAS_GTHREADS)
-    Sleep(5000);
-#else
-    std::this_thread::sleep_for(std::chrono::seconds(5));
-#endif
+        const int body_length = static_cast<int>(std::strlen(kHttpResponseBody));
+        const int response_length =
+            std::snprintf(response_buffer, sizeof(response_buffer),
+                          kHttpResponseTemplate, body_length, kHttpResponseBody);
 
-    const int body_length = static_cast<int>(std::strlen(kHttpResponseBody));
-    const int response_length =
-        std::snprintf(response_buffer, sizeof(response_buffer),
-                      kHttpResponseTemplate, body_length, kHttpResponseBody);
-
-    if (response_length > 0) {
-        send(client_socket, response_buffer, response_length, 0);
-        std::cout << "[Thread ID: " << GetCurrentThreadId()
-                  << "] Response sent" << std::endl;
+        if (response_length > 0) {
+            send(client_socket, response_buffer, response_length, 0);
+        }
+    } else if (bytes_received < 0) {
+        const int error_code = WSAGetLastError();
+        // Ignore normal connection aborts/resets by peer to avoid cluttering stdout,
+        // but print other errors.
+        if (error_code != WSAECONNRESET && error_code != WSAECONNABORTED) {
+            std::cerr << "recv() failed with error: " << error_code << std::endl;
+        }
     }
 
     closesocket(client_socket);
